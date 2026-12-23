@@ -14,8 +14,6 @@ const UNITS: Record<string, number> = { m: MIN, h: HOUR, d: DAY }
 export const TTL_MS: Record<CacheKeeperCache['ttl'], number> = { '5m': 5 * MIN, '1h': HOUR }
 /** The refresh goes this long before the cache would expire. */
 export const LEAD_MS = 10 * MIN
-/** The least time between two refreshes: a failed one is tried again, never in a loop. */
-export const RETRY_MS = MIN
 
 export const OFF: CacheKeeperState = { isOn: false, limitMs: null, stopsAt: null, cache: null, lastRefresh: null }
 
@@ -37,23 +35,45 @@ export const cacheOf = (pc: SessionPromptCache | undefined): CacheKeeperCache | 
 export const isSameCache = (a: CacheKeeperCache | null, b: CacheKeeperCache | null): boolean =>
   a === b || (a !== null && b !== null && a.expiresAt === b.expiresAt && a.ttl === b.ttl)
 
+/**
+ * When the cache expires. The engine moves its figure with a keep-warm
+ * request too, as observed; should it not, a refresh that read or wrote the
+ * cache still counts from the moment it went, rather than the cache reading
+ * as expired.
+ */
+export const expiryOf = (cache: CacheKeeperCache | null, last: CacheKeeperRefresh | null): number | null => {
+  if (cache === null) return null
+  const refreshed = last !== null && last.result !== 'failed' ? last.at + TTL_MS[cache.ttl] : null
+  if (cache.expiresAt === null) return refreshed
+  return refreshed === null ? cache.expiresAt : Math.max(cache.expiresAt, refreshed)
+}
+
 /** `until`: when to look again, null for never until something changes. */
 export type Decision = { action: 'refresh' } | { action: 'stop' } | { action: 'wait'; until: number | null }
 
 const earliest = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.min(a, b))
 
-export const decide = (s: CacheKeeperState, now: number): Decision => {
+/** `isTurn`: a main-thread turn is running. */
+export const decide = (s: CacheKeeperState, now: number, isTurn: boolean): Decision => {
   if (!s.isOn) return { action: 'wait', until: null }
   if (s.stopsAt !== null && now >= s.stopsAt) return { action: 'stop' }
   const wait = (until: number | null): Decision => ({ action: 'wait', until: earliest(until, s.stopsAt) })
-  const expiresAt = s.cache?.expiresAt ?? null
+  const expiresAt = expiryOf(s.cache, s.lastRefresh)
   // A cache already expired is left alone: warming it again would write it
   // whole, for a conversation nobody is using. Its next request warms it, and
   // the measure after it looks again.
   if (s.cache === null || expiresAt === null || now >= expiresAt) return wait(null)
-  // The engine moves the expiry with a keep-warm request too; until it has,
-  // the request just sent stands for this one.
-  const due = Math.max(expiresAt - leadOf(s.cache.ttl), (s.lastRefresh?.at ?? 0) + RETRY_MS)
+  // The turn's own requests refresh the cache, and a fork in the middle of
+  // one forks its pending tool call: the model answers it at length and
+  // writes a cache entry of its own. The turn's end looks again.
+  if (isTurn) return wait(null)
+  const lead = leadOf(s.cache.ttl)
+  const last = s.lastRefresh
+  // One refresh covers the lead, unless the engine's expiry moved past it
+  // since: a figure that does not move never makes requests follow each
+  // other, and a failed refresh leaves the cache to expire.
+  const isMoved = last === null || (s.cache.expiresAt ?? 0) >= last.at + TTL_MS[s.cache.ttl]
+  const due = Math.max(expiresAt - lead, isMoved ? 0 : last.at + lead)
   if (due >= expiresAt) return wait(null)
   // Turned on with less than the lead left, or a timer late: at once.
   return now >= due ? { action: 'refresh' } : wait(due)
@@ -135,7 +155,7 @@ const REFRESHED: Record<CacheKeeperRefresh['result'], string> = {
 /** The reply to `/cache-keeper` alone: keep-warm, the cache, the last refresh. */
 export const stateText = (s: CacheKeeperState, now: number): string => {
   const lines = [s.isOn ? limitLine(s, now, 'Keep-warm is on') : 'Keep-warm is off.']
-  const expiresAt = s.cache?.expiresAt ?? null
+  const expiresAt = expiryOf(s.cache, s.lastRefresh)
   if (s.cache === null || expiresAt === null) lines.push('Nothing is cached yet.')
   else lines.push(`The prompt cache (${s.cache.ttl}) ${now < expiresAt ? 'expires' : 'expired'} at ${clockTime(expiresAt, now)}.`)
   const r = s.lastRefresh
@@ -144,9 +164,8 @@ export const stateText = (s: CacheKeeperState, now: number): string => {
 }
 
 /** The toast after a refresh that did not keep the cache as it was; null for one that did. */
-export const refreshToast = (r: CacheKeeperRefresh, previous: CacheKeeperRefresh | null): string | null => {
+export const refreshToast = (r: CacheKeeperRefresh): string | null => {
   if (r.result === 'rebuilt') return 'Keep-warm: the cache had already expired, the refresh wrote it again.'
-  // Said once for a run of failures: one is tried again every minute.
-  if (r.result === 'failed' && previous?.result !== 'failed') return `Keep-warm: the refresh failed (${r.reason}).`
+  if (r.result === 'failed') return `Keep-warm: the refresh failed (${r.reason}).`
   return null
 }

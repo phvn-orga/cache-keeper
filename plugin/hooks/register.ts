@@ -35,10 +35,12 @@ const unavailable = async (): Promise<CacheKeeperSetResult> => ({ ok: false, err
 /** The noun as `engine.create` adds it: this mod's hooks answer its calls. */
 const STUB: CacheKeeper = { set: unavailable }
 
-// Gone at a reload, whose `session.start` looks again from the state.
+// Gone at a reload, whose `session.start` looks again from the state. A
+// reload lands between turns, so `isTurn` starts over at false.
 let timer: { cancel: () => void } | null = null
 let checks: Promise<void> = Promise.resolve()
 let defaultLimit = '24h'
+let isTurn = false
 
 /** Runs a check after the ones under way: two at once could send two requests. */
 function schedule($: $) {
@@ -47,7 +49,7 @@ function schedule($: $) {
 
 // Takes the engine's figure for the cache, then refreshes, stops or sets the
 // timer for the next look. Everything that moves the decision looks again:
-// turning on, a measure of the cache, the timer.
+// turning on, a measure of the cache, a main-thread turn's end, the timer.
 async function check($: $) {
   const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
   const cache = cacheOf(usage.promptCache)
@@ -55,14 +57,14 @@ async function check($: $) {
   if (!isSameCache(s.cache, cache)) s = await update($, keepWarm, v => ({ ...v, cache }))
   timer?.cancel()
   timer = null
-  const d = decide(s, now)
+  const d = decide(s, now, isTurn)
   if (d.action === 'stop') {
     await update($, keepWarm, v => ({ ...v, isOn: false, limitMs: null, stopsAt: null }))
     $.ui.toast(stoppedText(s.limitMs))
     return
   }
   if (d.action === 'refresh') {
-    await refresh($, now, s)
+    await refresh($, now)
     return check($)
   }
   if (d.until !== null) timer = $.clock.after(Math.max(0, d.until - now), () => schedule($))
@@ -70,10 +72,10 @@ async function check($: $) {
 
 // One request over the session's own transcript, which reads the cached
 // prefix and so restarts the cache's life. Nothing joins the conversation.
-async function refresh($: $, at: number, s: CacheKeeperState) {
+async function refresh($: $, at: number) {
   const r = refreshOf(await $.model.fork({ prompt: REFRESH_PROMPT }), at)
   await update($, keepWarm, v => ({ ...v, lastRefresh: r }))
-  const toast = refreshToast(r, s.lastRefresh)
+  const toast = refreshToast(r)
   if (toast !== null) $.ui.toast(toast)
 }
 
@@ -129,12 +131,15 @@ export const register: Register = (on, options) => {
 
   // Once per load: the session's start, or a reload, which keeps the state.
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'cache-keeper',
-      description: "Keep the prompt cache warm while you're away, or show where it stands",
-      argumentHint: '[30m | 4h | 1d | always | on | off]',
-    })
+    // First: a command refused must not leave keep-warm untimed after a reload.
     schedule($)
+    await $.command
+      .register({
+        name: 'cache-keeper',
+        description: "Keep the prompt cache warm while you're away, or show where it stands",
+        argumentHint: '[30m | 4h | 1d | always | on | off]',
+      })
+      .catch(error => $.ui.log(`cache-keeper: /cache-keeper not registered: ${String(error)}`, { to: 'debug' }))
     return next(e)
   })
 
@@ -145,6 +150,19 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'composer' || e.origin.kind === 'bridge') await personSpoke($).catch(() => undefined)
     return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) isTurn = true
+    return next(e)
+  })
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) {
+      isTurn = false
+      schedule($)
+    }
+    return result
   })
 
   // After each main-thread turn: the cache's new expiry.
