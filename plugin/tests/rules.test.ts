@@ -4,10 +4,10 @@ import type { CacheKeeperState } from '../types'
 import {
   LEAD_MS,
   OFF,
-  RETRY_MS,
   TTL_MS,
   USAGE,
   decide,
+  expiryOf,
   formatLimit,
   onText,
   parseCommand,
@@ -29,58 +29,68 @@ const ON: CacheKeeperState = { ...OFF, isOn: true, cache: { expiresAt: EXPIRES, 
 const DUE = EXPIRES - LEAD_MS
 
 test('nothing happens while keep-warm is off', async () => {
-  expect(decide({ ...ON, isOn: false }, DUE + 1000)).toEqual({ action: 'wait', until: null })
+  expect(decide({ ...ON, isOn: false }, DUE + 1000, false)).toEqual({ action: 'wait', until: null })
 })
 
 test('it waits for the lead while the cache is far from expiring', async () => {
-  expect(decide(ON, T0)).toEqual({ action: 'wait', until: DUE })
+  expect(decide(ON, T0, false)).toEqual({ action: 'wait', until: DUE })
 })
 
 test('it refreshes in the last ten minutes before expiry', async () => {
-  expect(decide(ON, DUE)).toEqual({ action: 'refresh' })
+  expect(decide(ON, DUE, false)).toEqual({ action: 'refresh' })
 })
 
 test('turned on with less than ten minutes left, it refreshes at once', async () => {
   const fiveLeft = { ...ON, cache: { expiresAt: T0 + 5 * MIN, ttl: '1h' as const } }
-  expect(decide(fiveLeft, T0)).toEqual({ action: 'refresh' })
+  expect(decide(fiveLeft, T0, false)).toEqual({ action: 'refresh' })
 })
 
 test('an expired cache is left alone', async () => {
-  expect(decide(ON, EXPIRES)).toEqual({ action: 'wait', until: null })
-  expect(decide({ ...ON, cache: { expiresAt: null, ttl: '1h' } }, T0)).toEqual({ action: 'wait', until: null })
+  expect(decide(ON, EXPIRES, false)).toEqual({ action: 'wait', until: null })
+  expect(decide({ ...ON, cache: { expiresAt: null, ttl: '1h' } }, T0, false)).toEqual({ action: 'wait', until: null })
 })
 
 test('nothing is refreshed before the first response', async () => {
-  expect(decide({ ...ON, cache: null }, T0)).toEqual({ action: 'wait', until: null })
+  expect(decide({ ...ON, cache: null }, T0, false)).toEqual({ action: 'wait', until: null })
 })
 
-test('one refresh covers a cache, even before the engine moved its expiry', async () => {
+test('it never refreshes during a main-thread turn, whose own requests refresh the cache', async () => {
+  expect(decide(ON, DUE, true)).toEqual({ action: 'wait', until: null })
+  // The stop still comes.
+  expect(decide({ ...ON, limitMs: HOUR, stopsAt: DUE + MIN }, DUE, true)).toEqual({ action: 'wait', until: DUE + MIN })
+})
+
+test('a refresh that read the cache counts, even when the engine expiry does not move', async () => {
   const s = { ...ON, lastRefresh: { at: DUE, result: 'warm' as const } }
-  expect(decide(s, DUE + 1000)).toEqual({ action: 'wait', until: DUE + RETRY_MS })
-  // Moved by the request: the next is fifty minutes on.
-  const moved = { ...s, cache: { expiresAt: DUE + HOUR, ttl: '1h' as const } }
-  expect(decide(moved, DUE + 1000)).toEqual({ action: 'wait', until: DUE + HOUR - LEAD_MS })
+  expect(expiryOf(s.cache, s.lastRefresh)).toBe(DUE + HOUR)
+  expect(decide(s, DUE + 1000, false)).toEqual({ action: 'wait', until: DUE + HOUR - LEAD_MS })
+  expect(decide(s, DUE + HOUR - LEAD_MS, false)).toEqual({ action: 'refresh' })
 })
 
-test('a failed refresh is tried again a minute later, not at once', async () => {
-  const s = { ...ON, lastRefresh: { at: DUE, result: 'failed' as const, reason: 'api-error' } }
-  expect(decide(s, DUE + 1000)).toEqual({ action: 'wait', until: DUE + RETRY_MS })
-  expect(decide(s, DUE + RETRY_MS)).toEqual({ action: 'refresh' })
+test('after a refresh, no other for the lead unless the engine expiry moved', async () => {
+  const s = { ...ON, cache: { expiresAt: T0 + 5 * MIN, ttl: '1h' as const }, lastRefresh: { at: T0, result: 'warm' as const } }
+  // Moved by the request, or by a request of the main thread: the engine's figure rules.
+  expect(decide({ ...s, cache: { expiresAt: T0 + 2 * HOUR, ttl: '1h' } }, T0 + 1000, false)).toEqual({ action: 'wait', until: T0 + 2 * HOUR - LEAD_MS })
+  // A failed one moved nothing: the cache is left to expire, never asked again at once.
+  const failed = { ...s, lastRefresh: { at: T0, result: 'failed' as const, reason: 'api-error' } }
+  expect(expiryOf(failed.cache, failed.lastRefresh)).toBe(T0 + 5 * MIN)
+  expect(decide(failed, T0 + 1000, false)).toEqual({ action: 'wait', until: null })
 })
 
 test('a five-minute cache is refreshed half-way, and a refresh never calls for another at once', async () => {
   const short: CacheKeeperState = { ...ON, cache: { expiresAt: T0 + TTL_MS['5m'], ttl: '5m' } }
-  expect(decide(short, T0)).toEqual({ action: 'wait', until: T0 + 2.5 * MIN })
-  const after = { ...short, cache: { expiresAt: T0 + 7.5 * MIN, ttl: '5m' as const }, lastRefresh: { at: T0 + 2.5 * MIN, result: 'warm' as const } }
-  expect(decide(after, T0 + 2.5 * MIN)).toEqual({ action: 'wait', until: T0 + 5 * MIN })
+  expect(decide(short, T0, false)).toEqual({ action: 'wait', until: T0 + 2.5 * MIN })
+  const after = { ...short, lastRefresh: { at: T0 + 2.5 * MIN, result: 'warm' as const } }
+  expect(decide(after, T0 + 2.5 * MIN, false)).toEqual({ action: 'wait', until: T0 + 5 * MIN })
+  expect(decide({ ...after, cache: { expiresAt: T0 + 7.5 * MIN, ttl: '5m' } }, T0 + 2.5 * MIN, false)).toEqual({ action: 'wait', until: T0 + 5 * MIN })
 })
 
 test('it stops once the limit passed, and looks again at the stop', async () => {
   const limited = { ...ON, limitMs: 4 * HOUR, stopsAt: T0 + 10 * MIN }
-  expect(decide(limited, T0)).toEqual({ action: 'wait', until: T0 + 10 * MIN })
-  expect(decide(limited, T0 + 10 * MIN)).toEqual({ action: 'stop' })
+  expect(decide(limited, T0, false)).toEqual({ action: 'wait', until: T0 + 10 * MIN })
+  expect(decide(limited, T0 + 10 * MIN, false)).toEqual({ action: 'stop' })
   // The stop comes even with the cache expired.
-  expect(decide({ ...limited, cache: null }, T0 + 10 * MIN)).toEqual({ action: 'stop' })
+  expect(decide({ ...limited, cache: null }, T0 + 10 * MIN, false)).toEqual({ action: 'stop' })
 })
 
 test('a request that read the cache kept it; one that wrote more than it read rebuilt it; one that did neither failed', async () => {
@@ -96,12 +106,10 @@ test('a request that read the cache kept it; one that wrote more than it read re
   })
 })
 
-test('a failure is told once for a run of them', async () => {
-  const failed = { at: T0, result: 'failed' as const, reason: 'api-error' }
-  expect(refreshToast(failed, null)).toBe('Keep-warm: the refresh failed (api-error).')
-  expect(refreshToast({ ...failed, at: T0 + MIN }, failed)).toBeNull()
-  expect(refreshToast({ at: T0, result: 'warm' }, null)).toBeNull()
-  expect(refreshToast({ at: T0, result: 'rebuilt' }, null)).toBe('Keep-warm: the cache had already expired, the refresh wrote it again.')
+test('a refresh that failed or found the cache expired is told', async () => {
+  expect(refreshToast({ at: T0, result: 'failed', reason: 'api-error' })).toBe('Keep-warm: the refresh failed (api-error).')
+  expect(refreshToast({ at: T0, result: 'warm' })).toBeNull()
+  expect(refreshToast({ at: T0, result: 'rebuilt' })).toBe('Keep-warm: the cache had already expired, the refresh wrote it again.')
 })
 
 test('a limit is a whole number of minutes, hours or days, or always', async () => {
@@ -134,7 +142,7 @@ test('the command says where keep-warm stands, the cache and the last refresh', 
   expect(stateText(limited, T0)).toBe(
     [
       'Keep-warm is on until 18:00: it stops 4h after your last message.',
-      'The prompt cache (1h) expires at 14:30.',
+      'The prompt cache (1h) expires at 14:40.',
       'Last refresh at 13:40: the cache was read and lives on.',
     ].join('\n'),
   )

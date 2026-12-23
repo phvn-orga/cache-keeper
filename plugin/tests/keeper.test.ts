@@ -11,15 +11,25 @@ const T0 = new Date(2026, 11, 23, 14, 0).getTime()
 type Cache = { expiresAt?: number; ttl: '5m' | '1h' }
 
 // Stands for the engine beneath: the clock, the main thread's prompt cache as
-// `$.session.usage()` reads it, the keep-warm requests, which move its expiry
-// as the engine does, and what the session shows. The kit cannot raise `session.load`, whose `{ id }` only the engine
-// answers: a conversation change is not covered here. `read`: what a keep-warm request reads from the
-// cache, 0 for one that fails.
-const engine = (on: any, cache: Cache | null) => {
+// `$.session.usage()` reads it, the keep-warm requests, and what the session
+// shows. The kit cannot raise `session.load`, whose `{ id }` only the engine
+// answers: a conversation change is not covered here. `read`: what a
+// keep-warm request reads from the cache, 0 for one that fails; `isMoved`:
+// whether a request moves the engine's expiry, as it did when observed;
+// `isRegisterRefused`: `$.command.register` throws.
+// `state`: the mod's stored value, given to stand for one a reload finds.
+const engine = (on: any, cache: Cache | null, state: CacheKeeperState | null = null) => {
   const clock = mock.clock(on, { now: T0 })
-  const w = { cache, read: 90_000, forks: [] as number[], toasts: [] as string[], commands: [] as string[], state: null as CacheKeeperState | null }
-  // Stored by the kit beneath: the last value the mod wrote.
-  on('state.set', (_: any, e: any, next: any) => (e.plugin === 'cache-keeper' && (w.state = e.value), next(e)))
+  const w = { cache, read: 90_000, isMoved: true, isRegisterRefused: false, forks: [] as number[], toasts: [] as string[], commands: [] as string[], state }
+  // Kept as the engine keeps it: a write on a version gone is refused.
+  let version = state === null ? 0 : 1
+  on('state.get', (_: any, e: any, next: any) => (w.state !== null ? { value: { value: w.state, version } } : next(e)))
+  on('state.set', (_: any, e: any) => {
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } } as any
+    w.state = e.value
+    version += 1
+    return { value: { isSet: true, version } } as any
+  })
   on('session.usage', () => ({
     value: {
       startedAt: T0 - HOUR,
@@ -31,15 +41,21 @@ const engine = (on: any, cache: Cache | null) => {
   on('model.fork', () => {
     w.forks.push(clock.now())
     if (w.read === 0) return { value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded_error', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } } as any
-    if (w.cache) w.cache = { ...w.cache, expiresAt: clock.now() + HOUR }
+    if (w.cache && w.isMoved) w.cache = { ...w.cache, expiresAt: clock.now() + HOUR }
     return { value: { isAnswered: true, text: 'ok', usage: { input_tokens: 20, output_tokens: 1, cache_read_input_tokens: w.read, cache_creation_input_tokens: 0 } } } as any
   })
   on('ui.toast', (_: any, e: any) => (w.toasts.push(e.text), { value: undefined }) as any)
   on('ui.log', () => ({ value: undefined }) as any)
-  on('command.register', (_: any, e: any) => (w.commands.push(e.name), { value: { command: e.name } }) as any)
+  on('command.register', (_: any, e: any) => {
+    if (w.isRegisterRefused) throw new Error('refused')
+    w.commands.push(e.name)
+    return { value: { command: e.name } } as any
+  })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.measure', (_: any, e: any) => ({ changed: e.changed }))
   on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   return { clock, w }
 }
 
@@ -48,6 +64,9 @@ const command = async ($: any, args = '') => (await $.command.run({ command: 'ca
 // What the engine raises after a main-thread turn moved the cache.
 const measured = ($: any) => $.session.measure({ context: { tokens: 90_000, window: 200_000, percent: 45 }, rateLimits: [], changed: ['promptCache'] })
 const typed = ($: any, kind = 'composer') => $.prompt.submit({ text: 'go on', wait: false, origin: { kind } })
+const turnStarts = ($: any, agentId?: string) => $.turn.start({ text: 'go on', turnId: 't1', ...(agentId && { agentId }) })
+const turnEnds = ($: any, agentId?: string) =>
+  $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer', ...(agentId && { agentId }) })
 
 test('the session start registers /cache-keeper, and keep-warm starts off', async ($, on) => {
   const { w } = engine(on, { expiresAt: T0 + 5 * MIN, ttl: '1h' })
@@ -108,19 +127,52 @@ test('an expired cache is left alone, until a request warms it again', async ($,
   expect(w.forks).toEqual([T0 + 80 * MIN])
 })
 
-test('a failed refresh is told once and tried again a minute later', async ($, on) => {
+test('the engine expiry not moving after a refresh, keep-warm goes on for hours', async ($, on) => {
+  const { clock, w } = engine(on, { expiresAt: T0 + 30 * MIN, ttl: '1h' })
+  w.isMoved = false
+  await start($)
+  await command($, 'always')
+  await clock.advance(5 * HOUR)
+  // Each refresh times the next, fifty minutes on: never two in a row, never a lapse.
+  expect(w.forks).toEqual([20, 70, 120, 170, 220, 270].map(m => T0 + m * MIN))
+  expect(w.state?.isOn).toBe(true)
+})
+
+test('a failed refresh is told, and the cache left to expire rather than asked again at once', async ($, on) => {
   const { clock, w } = engine(on, { expiresAt: T0 + 5 * MIN, ttl: '1h' })
   w.read = 0
   await start($)
   await command($, '4h')
   await clock.settle()
-  await clock.advance(MIN)
-  expect(w.forks).toEqual([T0, T0 + MIN])
+  await clock.advance(HOUR)
+  expect(w.forks).toEqual([T0])
   expect(w.toasts).toEqual(['Keep-warm: the refresh failed (api-error).'])
-  w.read = 90_000
-  await clock.advance(MIN)
-  expect(w.forks.length).toBe(3)
-  expect(w.state!.lastRefresh?.result).toBe('warm')
+  expect(w.state?.lastRefresh).toEqual({ at: T0, result: 'failed', reason: 'api-error' })
+})
+
+test('no refresh during a main-thread turn: its end looks again', async ($, on) => {
+  const { clock, w } = engine(on, { expiresAt: T0 + 30 * MIN, ttl: '1h' })
+  await start($)
+  await command($, 'always')
+  await clock.advance(15 * MIN)
+  await turnStarts($)
+  // A subagent's turn ending does not end the main thread's.
+  await turnStarts($, 'a1')
+  await turnEnds($, 'a1')
+  await clock.advance(10 * MIN)
+  expect(w.forks).toEqual([])
+  await turnEnds($)
+  await clock.settle()
+  expect(w.forks).toEqual([T0 + 25 * MIN])
+})
+
+test('a reload finds keep-warm on and times it again, even when the command cannot be registered', async ($, on) => {
+  const on4h: CacheKeeperState = { isOn: true, limitMs: 4 * HOUR, stopsAt: T0 + 4 * HOUR, cache: null, lastRefresh: null }
+  const { clock, w } = engine(on, { expiresAt: T0 + 30 * MIN, ttl: '1h' }, on4h)
+  w.isRegisterRefused = true
+  await start($).catch(() => undefined)
+  await clock.advance(20 * MIN)
+  expect(w.forks).toEqual([T0 + 20 * MIN])
 })
 
 test('it stops at the limit counted from the last message the person sent, and says so', async ($, on) => {
@@ -177,7 +229,7 @@ test('a configured default that is not a limit is said, and keep-warm stays off'
   const { w } = engine(on, { expiresAt: T0 + HOUR, ttl: '1h' })
   await start($)
   expect(await command($, 'on')).toBe(`The mod's default limit, "soon" is not a limit: give a duration such as 30m, 4h or 1d, or always.`)
-  expect(w.state?.isOn).toBe(false)
+  expect(w.state?.isOn).not.toBe(true)
 })
 
 test('arguments the command does not take print its usage', async ($, on) => {
@@ -214,3 +266,4 @@ test('the noun turns keep-warm on and off as the command does', { plugins: [cock
   expect(await callSet($, { isOn: false })).toEqual({ ok: true })
   expect(w.state!.isOn).toBe(false)
 })
+
