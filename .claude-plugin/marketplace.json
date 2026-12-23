@@ -1,0 +1,11 @@
+{
+  "name": "cache-keeper",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "cache-keeper",
+      "source": "./plugin",
+      "description": "Keeps the main thread's prompt cache warm while the person is away, until a limit counted from their last message."
+    }
+  ]
+}

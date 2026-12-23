@@ -1,0 +1,15 @@
+{
+  "name": "cache-keeper",
+  "version": "0.1.0",
+  "description": "Keeps the main thread's prompt cache warm while the person is away, until a limit counted from their last message.",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "defaultLimit": {
+      "type": "string",
+      "title": "Default limit",
+      "description": "How long keep-warm runs after the last message when turned on without a limit: a duration such as 30m, 4h or 1d, or always.",
+      "default": "24h"
+    }
+  }
+}
